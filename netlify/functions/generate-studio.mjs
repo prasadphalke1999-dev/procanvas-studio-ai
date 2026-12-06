@@ -1,4 +1,91 @@
 import { GoogleGenAI, Type } from '@google/genai';
+import OpenAI from 'openai';
+
+// Netlify AI Gateway injects provider credentials (GEMINI_API_KEY / OPENAI_API_KEY and
+// their base URLs) at runtime, so both SDKs use zero-config constructors.
+// Every model here must appear in AI Gateway's supported model list — unlisted IDs
+// (e.g. gemini-2.5-flash, gemini-2.0-flash) fail with `unknown_model`.
+// Models are tried in order; the next one is used only if the previous is unavailable.
+const MODEL_CHAIN = [
+  { provider: 'gemini', model: 'gemini-3-flash-preview' },
+  { provider: 'gemini', model: 'gemini-flash-latest' },
+  { provider: 'openai', model: 'gpt-4o-mini' },
+];
+
+let geminiClient;
+let openaiClient;
+const gemini = () => (geminiClient ??= new GoogleGenAI({}));
+const openai = () => (openaiClient ??= new OpenAI());
+
+// True when the gateway rejects the model itself (unknown/unsupported model),
+// as opposed to a bad request or a transient failure.
+function isModelUnavailableError(err) {
+  const status = err?.status ?? err?.code;
+  const text = `${err?.message ?? ''} ${JSON.stringify(err?.error ?? '')}`.toLowerCase();
+  return (
+    status === 404 ||
+    text.includes('unknown_model') ||
+    text.includes('unable to find suitable provider') ||
+    text.includes('model not found') ||
+    text.includes('not supported')
+  );
+}
+
+async function callGemini(model, { systemInstruction, parts, schema, temperature }) {
+  const response = await gemini().models.generateContent({
+    model,
+    contents: [{ role: 'user', parts }],
+    config: {
+      systemInstruction,
+      responseMimeType: 'application/json',
+      responseSchema: schema,
+      temperature,
+    },
+  });
+  return JSON.parse(response.text);
+}
+
+async function callOpenAI(model, { systemInstruction, parts, jsonShape, temperature }) {
+  const content = parts.map((part) =>
+    part.inlineData
+      ? {
+          type: 'image_url',
+          image_url: { url: `data:${part.inlineData.mimeType};base64,${part.inlineData.data}` },
+        }
+      : { type: 'text', text: part.text }
+  );
+  const completion = await openai().chat.completions.create({
+    model,
+    temperature,
+    response_format: { type: 'json_object' },
+    messages: [
+      {
+        role: 'system',
+        content: `${systemInstruction}\n\nRespond with a single JSON object only, shaped like:\n${jsonShape}`,
+      },
+      { role: 'user', content },
+    ],
+  });
+  return JSON.parse(completion.choices[0]?.message?.content || '{}');
+}
+
+// Runs the request against MODEL_CHAIN, falling through to the next model only when
+// the current one is unavailable. Any other error is thrown to the caller.
+async function generateJson(request) {
+  let lastError;
+  for (const { provider, model } of MODEL_CHAIN) {
+    try {
+      return provider === 'openai'
+        ? await callOpenAI(model, request)
+        : await callGemini(model, request);
+    } catch (err) {
+      if (!isModelUnavailableError(err)) throw err;
+      console.warn(`AI Gateway model ${provider}/${model} unavailable, trying next fallback.`);
+      lastError = err;
+    }
+  }
+  throw lastError;
+}
 
 const ROLES = [
   'Atmosphere',
@@ -243,6 +330,10 @@ const BRUSH_ONLY_SCHEMA = {
   required: ['brush'],
 };
 
+// Plain-text JSON shapes for the OpenAI fallback (Gemini uses the typed schemas above).
+const BRUSH_JSON_SHAPE = `{"brush": {"name": string, "category": "Ink"|"Charcoal"|"Gouache"|"Watercolor"|"Oil", "stabilization": int, "spacing": int, "taper": int, "opacity": int, "flow": int, "grainType": "charcoal"|"watercolor"|"halftone"|"canvas"|"splatter", "grainScale": int, "grainContrast": int, "scatter": int}}`;
+const STUDIO_JSON_SHAPE = `{"title": string, "artDirectionNote": string, "palette": [{"hex": "#RRGGBB", "name": string, "role": string}], "brush": ${BRUSH_JSON_SHAPE.slice(10, -1)}, "canvasBackground": "#RRGGBB"}`;
+
 const clamp = (val, min, max) => Math.max(min, Math.min(max, Math.round(Number(val) || min)));
 
 export default async (req) => {
@@ -280,38 +371,18 @@ export default async (req) => {
     );
   }
 
-  // Clean local fallback ONLY when running without Netlify AI Gateway environment
-  if (!process.env.GEMINI_API_KEY) {
-    const mock = buildMockRecipe(prompt, lockedColors);
-    return new Response(JSON.stringify(mock), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    });
-  }
-
   try {
     // Zero-config Netlify AI Gateway initialization
-    const ai = new GoogleGenAI({});
-
     if (mode === 'brush') {
-      const brushResponse = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: [
-          {
-            role: 'user',
-            parts: [{ text: `Design a digital illustration brush for: ${prompt.trim()}` }],
-          },
-        ],
-        config: {
-          systemInstruction: `You are a Digital Brush Engineer. Design a single bespoke digital brush matching the user's description.
+      const parsedBrush = await generateJson({
+        parts: [{ text: `Design a digital illustration brush for: ${prompt.trim()}` }],
+        schema: BRUSH_ONLY_SCHEMA,
+        jsonShape: BRUSH_JSON_SHAPE,
+        temperature: 0.7,
+        systemInstruction: `You are a Digital Brush Engineer. Design a single bespoke digital brush matching the user's description.
 Return JSON with a "brush" object:
 - name, category (Ink|Charcoal|Gouache|Watercolor|Oil), stabilization (0-100), spacing (1-50), taper (0-100), opacity (10-100), flow (10-100), grainType (charcoal|watercolor|halftone|canvas|splatter), grainScale (10-100), grainContrast (10-100), scatter (0-100, use 55-85 for splatter/spray brushes).`,
-          responseMimeType: 'application/json',
-          responseSchema: BRUSH_ONLY_SCHEMA,
-          temperature: 0.7,
-        },
       });
-      const parsedBrush = JSON.parse(brushResponse.text);
       const b = parsedBrush.brush || {};
       return new Response(
         JSON.stringify({
@@ -391,18 +462,13 @@ Keep artDirectionNote to exactly 2 evocative, actionable sentences on lighting a
         'Analyze this reference image’s lighting temperature, shadow-to-highlight ratio, and surface texture to create a studio palette and brush.',
     });
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: [{ role: 'user', parts }],
-      config: {
-        systemInstruction,
-        responseMimeType: 'application/json',
-        responseSchema: STUDIO_SCHEMA,
-        temperature: 0.75,
-      },
+    const parsed = await generateJson({
+      systemInstruction,
+      parts,
+      schema: STUDIO_SCHEMA,
+      jsonShape: STUDIO_JSON_SHAPE,
+      temperature: 0.75,
     });
-
-    const parsed = JSON.parse(response.text);
 
     // Ensure exact targetCount roles and enforce locked colors + clamped brush bounds
     const normalizedPalette = ROLES.slice(0, targetCount).map((role, idx) => {
@@ -462,12 +528,12 @@ Keep artDirectionNote to exactly 2 evocative, actionable sentences on lighting a
       }
     );
   } catch (err) {
+    // Degrade gracefully (e.g. local dev without AI Gateway, rate limits) so the
+    // client switches to its procedural "Local Preview" generator instead of erroring.
     console.error('Netlify AI Gateway error:', err);
-    return new Response(
-      JSON.stringify({
-        error: 'Failed to generate studio recipe via Netlify AI Gateway.',
-      }),
-      { status: 500, headers: { 'Content-Type': 'application/json' } }
-    );
+    return new Response(JSON.stringify(buildMockRecipe(prompt, lockedColors)), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
   }
 };
